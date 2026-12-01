@@ -98,7 +98,7 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal
       - name: Build and verify CLI package with SHA-256
         run: python3 scripts/package.py
-      - name: Cross-compile macOS ARM64 package (execution verified locally)
+      - name: Cross-compile macOS ARM64 package (no execution test)
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-darwin --toolchain 1.99.1
