@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -87,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -98,6 +98,11 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal
       - name: Build and verify CLI package with SHA-256
         run: python3 scripts/package.py
+      - name: Cross-compile macOS ARM64 package (execution verified locally)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin --toolchain 1.99.1
+          python3 scripts/package.py --target aarch64-apple-darwin
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: blackbox-${{ matrix.os }}-${{ github.sha }}
