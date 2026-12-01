@@ -1,0 +1,6 @@
+/target/
+/work/
+*.jsonl
+!examples/session.jsonl
+.idea/
+.DS_Store
