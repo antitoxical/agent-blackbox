@@ -1,4 +1,5 @@
 /target/
+/dist/
 /work/
 *.jsonl
 !examples/session.jsonl
