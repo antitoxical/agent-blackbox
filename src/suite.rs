@@ -21,14 +21,14 @@ const MAX_SUITE: u64 = 256 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct Suite {
     schema_version: u32,
-    cases: Vec<Case>,
+    pub(crate) cases: Vec<Case>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Case {
-    name: String,
-    recording: PathBuf,
+pub(crate) struct Case {
+    pub(crate) name: String,
+    pub(crate) recording: PathBuf,
     assertions: Vec<Assertion>,
 }
 
@@ -204,6 +204,8 @@ pub struct CaseReport {
     pub failures: Vec<Failure>,
     pub failure_count: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::runner::Execution>,
 }
 
 #[derive(Debug, Serialize)]
@@ -213,6 +215,8 @@ pub struct Report {
     pub failed: usize,
     pub errors: usize,
     pub cases: Vec<CaseReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<PathBuf>,
 }
 
 impl Report {
@@ -228,6 +232,9 @@ impl Report {
 
     pub fn text(&self) -> String {
         let mut text = String::new();
+        if let Some(path) = &self.artifacts {
+            text.push_str(&format!("Artifacts: {}\n", path.display()));
+        }
         for case in &self.cases {
             text.push_str(&format!(
                 "{} {}\n",
@@ -270,7 +277,12 @@ impl Report {
         for case in &self.cases {
             xml.push_str(&format!("  <testcase name=\"{}\">", case.name));
             if let Some(error) = case.error {
-                xml.push_str(&format!("<error message=\"{error}\"/>"));
+                let tag = if case.status == "failed" {
+                    "failure"
+                } else {
+                    "error"
+                };
+                xml.push_str(&format!("<{tag} message=\"{error}\"/>"));
             }
             if !case.failures.is_empty() {
                 xml.push_str("<failure>");
@@ -441,7 +453,7 @@ fn binding(call: &Entry, pointer: &str) -> Option<String> {
     }
 }
 
-pub fn run(path: &Path) -> Result<Report> {
+pub(crate) fn read(path: &Path) -> Result<Suite> {
     ensure!(
         std::fs::metadata(path)
             .map_err(|_| anyhow::anyhow!("cannot open suite"))?
@@ -454,57 +466,79 @@ pub fn run(path: &Path) -> Result<Report> {
     file.take(MAX_SUITE + 1)
         .read_to_string(&mut text)
         .map_err(|_| anyhow::anyhow!("cannot read UTF-8 suite"))?;
-    let suite = Suite::parse(&text)?;
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut report = Report {
-        schema_version: 1,
-        passed: 0,
-        failed: 0,
-        errors: 0,
-        cases: Vec::new(),
-    };
-    for case in suite.cases {
-        let path = base.join(case.recording);
+    Suite::parse(&text)
+}
+
+impl Case {
+    pub(crate) fn evaluate(&self, entries: &[Entry]) -> CaseReport {
         let result = (|| {
-            ensure!(std::fs::metadata(&path)?.is_file(), "not a regular file");
-            let entries = replay::load(&path)?;
-            let trace = Trace::new(&entries)?;
+            let trace = Trace::new(entries)?;
             let mut failures = Vec::new();
             let mut failure_count = 0;
-            for rule in &case.assertions {
+            for rule in &self.assertions {
                 let issues = trace.evaluate(rule);
                 failure_count += issues.len();
                 failures.extend(issues.into_iter().take(100 - failures.len()));
             }
             Ok::<_, anyhow::Error>((failures, failure_count))
         })();
-        let (status, error, failures, failure_count) = match result {
-            Ok((failures, 0)) => {
-                report.passed += 1;
-                ("passed", None, failures, 0)
-            }
-            Ok((failures, count)) => {
-                report.failed += 1;
-                ("failed", None, failures, count)
-            }
-            Err(_) => {
-                report.errors += 1;
-                (
-                    "error",
-                    Some("recording_unavailable_invalid_or_redacted"),
-                    vec![],
-                    0,
-                )
-            }
-        };
-        report.cases.push(CaseReport {
-            name: case.name,
-            status,
-            error,
-            failures,
-            failure_count,
-            truncated: failure_count > 100,
-        });
+        match result {
+            Ok((failures, count)) => CaseReport {
+                name: self.name.clone(),
+                status: if count == 0 { "passed" } else { "failed" },
+                error: None,
+                failures,
+                failure_count: count,
+                truncated: count > 100,
+                execution: None,
+            },
+            Err(_) => self.error("recording_unavailable_invalid_or_redacted", false),
+        }
     }
-    Ok(report)
+
+    pub(crate) fn error(&self, reason: &'static str, regression: bool) -> CaseReport {
+        CaseReport {
+            name: self.name.clone(),
+            status: if regression { "failed" } else { "error" },
+            error: Some(reason),
+            failures: vec![],
+            failure_count: 0,
+            truncated: false,
+            execution: None,
+        }
+    }
+}
+
+impl Report {
+    pub(crate) fn from_cases(cases: Vec<CaseReport>, artifacts: Option<PathBuf>) -> Self {
+        Self {
+            schema_version: 1,
+            passed: cases.iter().filter(|c| c.status == "passed").count(),
+            failed: cases.iter().filter(|c| c.status == "failed").count(),
+            errors: cases.iter().filter(|c| c.status == "error").count(),
+            cases,
+            artifacts,
+        }
+    }
+}
+
+pub fn run(path: &Path) -> Result<Report> {
+    let suite = read(path)?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let cases = suite
+        .cases
+        .iter()
+        .map(|case| {
+            let path = base.join(&case.recording);
+            let result = (|| {
+                ensure!(std::fs::metadata(&path)?.is_file(), "not a regular file");
+                replay::load(&path)
+            })();
+            match result {
+                Ok(entries) => case.evaluate(&entries),
+                Err(_) => case.error("recording_unavailable_invalid_or_redacted", false),
+            }
+        })
+        .collect();
+    Ok(Report::from_cases(cases, None))
 }

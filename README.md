@@ -1,6 +1,6 @@
 # AgentBlackBox
 
-AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.2 добавляет YAML suites и offline test runner к транспортному MVP. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
+AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.3 добавляет запуск агента со strict mock и проверку новой наблюдаемой сессии. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
 
 ## Быстрый запуск
 
@@ -10,6 +10,7 @@ AgentBlackBox записывает MCP tool interactions, воспроизвод
 cargo build --locked --bins
 python3 scripts/demo.py
 python3 scripts/refund_demo.py
+python3 scripts/runner_demo.py
 ```
 
 Demo общается с настоящими subprocess через stdio: `initialize`, notifications, `tools/list`, два параллельных `tools/call` с ответами в обратном порядке. Затем запускает `inspect` и новый процесс replay с другими request ID. Создаёт уникальный каталог `work/demo-*`, сохраняет там запись и сообщает путь. Существующие файлы не перезаписываются.
@@ -25,6 +26,8 @@ blackbox inspect --recording session.jsonl
 blackbox test --suite examples/refund.yaml
 blackbox test --suite examples/refund.yaml --format json
 blackbox test --suite examples/refund.yaml --format junit --out report.xml
+blackbox run --suite examples/refund.yaml -- ./scripts/refund_agent.py
+blackbox run --suite examples/refund.yaml --timeout-ms 10000 --format json --artifacts ./new-run -- ./scripts/refund_agent.py
 ```
 
 Для запуска из сборки используйте `target/debug/blackbox`, для fixture — `target/debug/mcp-fixture`. При заданном `CARGO_TARGET_DIR` бинарники находятся в нём. Установка CLI: `cargo install --path . --bin blackbox --locked`.
@@ -45,7 +48,7 @@ blackbox test --suite examples/refund.yaml --format junit --out report.xml
 
 ## Бизнес-инварианты и test runner
 
-`blackbox test` читает YAML suite и проверяет завершённые локальные JSONL-записи. Он не запускает агента или original server, не вызывает tools и не делает сетевых запросов. Это анализ зафиксированного поведения. Для запуска произвольного агента потребуется следующий слой orchestration; автоматический pipeline «agent command → recording → assertions» пока представлен только конкретным refund-demo.
+`blackbox test` читает YAML suite и проверяет завершённые локальные JSONL-записи. Он не запускает агента или original server, не вызывает tools и не делает сетевых запросов. Для запуска отдельного процесса агента используйте `blackbox run`, описанный ниже.
 
 Готовый пример — `examples/refund.yaml`, запись в `examples/refund/recordings/good.jsonl`. Пути recording разрешаются относительно YAML-файла, а не текущего каталога. У каждого кейса — уникальное публичное имя, локальная запись и непустой список правил с уникальными `id`:
 
@@ -95,6 +98,35 @@ python3 scripts/refund_demo.py
 
 Demo сохраняет новые записи и JSON/JUnit-отчёты в уникальном `work/refund-demo-*`. Он требует exit 0 у хорошего кейса и exit 1 с **конкретными assertion ID** у каждого плохого. Завершающий PASS означает, что все ожидаемые регрессии обнаружены; плохие кейсы runner при этом остаются failed. В CI отдельно запускаются committed good suite и этот demo на Linux/macOS.
 
+## Запуск агента под тестом (0.3)
+
+```sh
+cargo run --locked --bin blackbox -- run --suite examples/refund.yaml -- ./scripts/refund_agent.py
+python3 scripts/runner_demo.py
+```
+
+Первый адаптер — **stdio MCP client**: агент пишет только JSON-RPC requests/notifications в stdout и читает ответы mock-сервера из stdin. Диагностика агента может идти в stderr, который runner отбрасывает, не сохраняет и не выводит. Обычный агент, печатающий текст в stdout или самостоятельно запускающий MCP-серверы, требует адаптера. Автоматическое подключение любого SDK/agent framework не заявляется. `scripts/refund_agent.py` — отдельный детерминированный процесс с этим контрактом.
+
+В `run` поле `case.recording` обозначает **reference fixture**. Runner валидирует его, создаёт встроенный strict replay (без server subprocess/network API), запускает команду из CLI и записывает фактические сообщения в новый `session.jsonl`. Assertions проверяют runner-owned sanitized observations из памяти, а не baseline. После завершения агента дополнительно проверяется соответствие файла наблюдения этой копии; подмена/повреждение записи — ошибка. Файл не является криптографически подписанным аудитом.
+
+Команда и аргументы передаются после `--`, без shell/eval и без executable fields в YAML. Явный путь к executable разрешается относительно исходного cwd до запуска; остальные аргументы передаются без изменений, поэтому пути в них должны быть абсолютными. Bare executable names ищутся через PATH. Программа, argv и окружение не пишутся в отчёт. Агент получает `BLACKBOX_CASE_NAME` (публичная метка) и `BLACKBOX_CASE_DIR` (его рабочий каталог); эти значения не содержат fixture payload.
+
+Кейсы исполняются последовательно в отдельных private cwd. `--artifacts` принимает только **новый** каталог с существующим parent; повторное использование отклоняется. По умолчанию создаётся сохраняемый random temp directory, путь выводится в отчёте. Структура — `case-0001/session.jsonl`, `case-0002/session.jsonl` и т.д.; case names никогда не используются как пути. На Unix корень имеет `0700`, recording — `0600`. Cwd `case-N/work` удаляется после остановки процессов. При ошибке cleanup он может остаться с файлами, которые записал сам агент; это не автоматически redacted данные. CI загружает только явно выбранные отчёты, не весь workspace.
+
+`--timeout-ms` (по умолчанию 10000, диапазон 1..3600000) действует на startup, stdio exchange и выход процесса после ограниченной по размеру проверки fixture. После deadline идёт ограниченный cleanup: TERM, 100 ms grace, KILL, ожидание завершения/reap (до 1 секунды на фазу) и короткий drain. Filesystem validation, sync/report I/O не являются прерываемыми OS-операциями с hard wall-clock гарантией. SIGINT/SIGTERM отменяют запуск, очищают текущий процесс и не запускают следующие кейсы.
+
+Поддерживаются Linux и macOS. Агент запускается в собственной process group; обычные descendants с теми же credentials наследуют группу и завершаются вместе с ним. `waitid(WNOWAIT)` наблюдает exit без reap, чтобы PID/PGID нельзя было переиспользовать до окончания всех group signals. На Darwin уже завершившаяся zombie-only группа может дать EPERM; это обрабатывается только после наблюдаемого exit лидера. Прямой ребёнок reap-ится runner; orphan zombies ожидают системный init/reaper. Это **не OS sandbox**: `setsid`/смена группы или credentials могут вывести descendants из containment. SIGKILL самого runner не даёт выполнить cleanup. Сетевая активность агента, доступ к файлам вне cwd, ресурсы и окружение не изолируются. Только mock MCP гарантированно не запускает оригинальный server и не обращается к сети.
+
+JSON добавляет `artifacts` и `case.execution`: `outcome`, `agent_exit_code`, `duration_ms`, относительный `recording`, `recording_complete`, `cleanup_succeeded`. Частичные записи при отказе сохраняются как sanitized prefix и не используются для assertions. Любая redaction фактической сессии даёт `recording_redacted`; секреты не подставляются обратно.
+
+- Exit **0**: агент завершился с 0, fixture израсходован, фактическая запись цела, assertions прошли.
+- Exit **1**: `assertion_failed`, `replay_mismatch` или `replay_incomplete` (агент с exit 0 не выполнил весь сценарий).
+- Exit **2**: `timeout`, `agent_failed`, `agent_spawn_failed`, `agent_protocol_error`, `agent_io_error`, `cancelled`, `fixture_invalid`, `fixture_redacted`, `fixture_unsupported`, `recording_error`, `recording_redacted`, `cleanup_failed` или ошибка CLI/setup/report. Ошибки имеют приоритет над регрессиями, как в `test`. JUnit использует failure для регрессий и error для infrastructure errors.
+
+Строгий mock не отвечает на неизвестный запрос для продолжения сценария: несовпадение сразу завершает кейс. Если агент превысил сумму относительно good fixture, результат — `replay_mismatch`. Чтобы отдельно проверить инвариант при совпадающем replay, runner-demo создаёт явно unsafe **локальную synthetic fixture**, совпадающую с плохим агентом. Replay тогда проходит, а assertions новой записи дают `assertion_failed`. Это не fallback к настоящему серверу и не ослабление matching/redaction.
+
+`runner_demo.py` проверяет пять исходов: good, mismatch, assertion failure, timeout и crash. Тесты дополнительно проверяют cancellation, descendants (включая TERM-ignoring child и ранний exit лидера), fresh cwd, recording tampering, malformed stdout, stderr secrecy, out-of-order IDs и большие двунаправленные frames. Основные API сверены с [Tokio process](https://docs.rs/tokio/latest/tokio/process/struct.Command.html#method.process_group) и [POSIX waitid](https://pubs.opengroup.org/onlinepubs/9699919799/functions/waitid.html).
+
 ## Redaction и граница безопасности
 
 По умолчанию действует консервативный allowlist. До сериализации на диск удаляются все произвольные строковые значения, в том числе tool arguments, `content.text`, error messages, URL, заголовки и вложенный JSON в строках. Чувствительные ключи (`token`, `secret`, `password`, `api_key`, `authorization`, `cookie`, `credential`, private/access keys и варианты) удаляются целиком, даже если значение — число или объект. Значения подходящих secret-переменных окружения длиной от четырёх символов дополнительно проверяются в сохраняемых строковых метках. ID всегда заменяются локальными aliases; исходные ID не сохраняются.
@@ -135,4 +167,4 @@ GitHub Actions запускает отдельные проверки форма
 
 Первоначальная загрузка существующего коммита — bootstrap `main`. CI/CD добавляется следующим PR. Защита `main` на GitHub должна требовать PR, успешный check `CI`, актуальность ветки и разрешённые discussions; force push и удаление `main` запрещены. Применимость серверных ограничений к приватному репозиторию зависит от GitHub-плана; наличие workflow само по себе не включает branch protection.
 
-Следующий продуктовый этап: универсальный agent command runner с deadlines и изоляцией тестов, более удобные безопасные synthetic fixtures и интеграция с реальным агентом. Изменения strict replay/redaction требуют отдельного дизайна.
+Следующий продуктовый этап: SDK/MCP-config адаптер для одного реального агента, удобное безопасное создание synthetic fixtures и отдельно спроектированная opt-in OS sandbox. Изменения strict replay/redaction требуют отдельного дизайна.
