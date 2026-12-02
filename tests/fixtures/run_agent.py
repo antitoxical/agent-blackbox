@@ -12,9 +12,10 @@ mode = sys.argv[1]
 marker = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 if mode == "descendant":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    marker.write_text(str(os.getpid()))
     heartbeat = marker.with_suffix(".alive")
-    for i in range(3000):
+    heartbeat.write_text("0")
+    marker.write_text(str(os.getpid()))
+    for i in range(1, 3000):
         heartbeat.write_text(str(i))
         time.sleep(0.02)
     raise SystemExit(0)
