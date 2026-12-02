@@ -4,10 +4,11 @@ version = 4
 
 [[package]]
 name = "agent-blackbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "serde",
  "serde-saphyr",
  "serde_json",

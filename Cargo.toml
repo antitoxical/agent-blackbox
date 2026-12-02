@@ -1,6 +1,6 @@
 [package]
 name = "agent-blackbox"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Local MCP stdio recording and strict offline replay"
@@ -17,6 +17,7 @@ serde_json = "1.0"
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "sync", "time", "signal"] }
 uuid = { version = "1.23", features = ["v4"] }
-
-[dev-dependencies]
 tempfile = "3.27"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

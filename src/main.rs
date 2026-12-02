@@ -22,6 +22,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run an agent using the stdio-client adapter and a local strict mock.
+    Run {
+        #[arg(long)]
+        suite: PathBuf,
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
+        /// A new private directory for per-case workspaces and sanitized traces.
+        #[arg(long)]
+        artifacts: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "text")]
+        format: ReportFormat,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<OsString>,
+    },
     /// Check business invariants in local recordings (no commands in YAML).
     Test {
         #[arg(long)]
@@ -53,17 +69,31 @@ enum Commands {
 
 fn main() {
     let command = Cli::parse().command;
-    let configuration_error_code = if matches!(command, Commands::Test { .. }) {
-        2
-    } else {
-        1
-    };
+    let configuration_error_code =
+        if matches!(command, Commands::Test { .. } | Commands::Run { .. }) {
+            2
+        } else {
+            1
+        };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("cannot create runtime");
     let result = runtime.block_on(async {
         match command {
+            Commands::Run {
+                suite,
+                timeout_ms,
+                artifacts,
+                format,
+                out,
+                command,
+            } => {
+                let report =
+                    agent_blackbox::runner::run(&suite, &command, timeout_ms, artifacts.as_deref())
+                        .await?;
+                render(&report, format, out.as_deref())
+            }
             Commands::Record { out, command } => agent_blackbox::proxy::record(&out, &command)
                 .await
                 .map(|()| 0),
@@ -94,6 +124,14 @@ fn test(
     out: Option<&std::path::Path>,
 ) -> anyhow::Result<u8> {
     let report = agent_blackbox::suite::run(path)?;
+    render(&report, format, out)
+}
+
+fn render(
+    report: &agent_blackbox::suite::Report,
+    format: ReportFormat,
+    out: Option<&std::path::Path>,
+) -> anyhow::Result<u8> {
     let output = match format {
         ReportFormat::Text => report.text(),
         ReportFormat::Json => format!("{}\n", serde_json::to_string_pretty(&report)?),

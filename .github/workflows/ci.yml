@@ -66,6 +66,8 @@ jobs:
         run: |
           cargo run --locked --bin blackbox -- test --suite examples/refund.yaml
           python3 scripts/refund_demo.py
+      - name: Run standalone agents with mock tools, assertions and deadlines
+        run: python3 scripts/runner_demo.py
       - name: Save refund JSON and JUnit reports
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -74,6 +76,7 @@ jobs:
           path: |
             work/refund-demo-*/*.xml
             work/refund-demo-*/*.json
+            work/run-demo-*/*/report.json
           if-no-files-found: warn
           retention-days: 14
 

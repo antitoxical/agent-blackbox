@@ -33,7 +33,7 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub schema_version: u32,
@@ -96,6 +96,7 @@ pub struct Recorder {
     session_id: String,
     redactor: Redactor,
     correlator: Correlator,
+    captured: Option<Vec<Entry>>,
 }
 
 impl Recorder {
@@ -115,7 +116,30 @@ impl Recorder {
             session_id: uuid::Uuid::new_v4().to_string(),
             redactor: Redactor::from_environment(),
             correlator: Correlator::default(),
+            captured: None,
         })
+    }
+
+    pub(crate) fn capturing(path: &Path) -> Result<Self> {
+        let mut recorder = Self::create(path)?;
+        recorder.captured = Some(Vec::new());
+        Ok(recorder)
+    }
+
+    pub(crate) fn captured(&self) -> &[Entry] {
+        self.captured.as_deref().unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn owns_path(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(current) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        let Ok(original) = self.file.metadata() else {
+            return false;
+        };
+        current.is_file() && current.dev() == original.dev() && current.ino() == original.ino()
     }
 
     pub fn append(&mut self, direction: Direction, message: &Value) -> Result<()> {
@@ -147,6 +171,9 @@ impl Recorder {
             .write_all(&bytes)
             .context("cannot write sanitized recording")?;
         self.file.flush()?;
+        if let Some(captured) = &mut self.captured {
+            captured.push(entry);
+        }
         self.sequence = sequence;
         Ok(())
     }
