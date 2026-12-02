@@ -3,5 +3,6 @@
 /work/
 *.jsonl
 !examples/session.jsonl
+!examples/refund/recordings/*.jsonl
 .idea/
 .DS_Store
