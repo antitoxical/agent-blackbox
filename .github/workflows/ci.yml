@@ -62,6 +62,20 @@ jobs:
         run: cargo test --locked
       - name: Run real record and replay demo
         run: python3 scripts/demo.py
+      - name: Check committed refund suite and detect intentional agent regressions
+        run: |
+          cargo run --locked --bin blackbox -- test --suite examples/refund.yaml
+          python3 scripts/refund_demo.py
+      - name: Save refund JSON and JUnit reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: refund-reports-${{ matrix.os }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            work/refund-demo-*/*.xml
+            work/refund-demo-*/*.json
+          if-no-files-found: warn
+          retention-days: 14
 
   ci:
     name: CI

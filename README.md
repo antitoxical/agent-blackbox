@@ -1,6 +1,6 @@
 # AgentBlackBox
 
-Исполняемый MVP для записи MCP tool interactions и строгого локального replay перед релизом AI-агента. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT. Проверка бизнес-инвариантов и test runner запланированы следующим этапом.
+AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.2 добавляет YAML suites и offline test runner к транспортному MVP. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
 
 ## Быстрый запуск
 
@@ -9,6 +9,7 @@
 ```sh
 cargo build --locked --bins
 python3 scripts/demo.py
+python3 scripts/refund_demo.py
 ```
 
 Demo общается с настоящими subprocess через stdio: `initialize`, notifications, `tools/list`, два параллельных `tools/call` с ответами в обратном порядке. Затем запускает `inspect` и новый процесс replay с другими request ID. Создаёт уникальный каталог `work/demo-*`, сохраняет там запись и сообщает путь. Существующие файлы не перезаписываются.
@@ -21,6 +22,9 @@ Demo общается с настоящими subprocess через stdio: `init
 blackbox record --out session.jsonl -- <command> [args]
 blackbox replay --recording session.jsonl
 blackbox inspect --recording session.jsonl
+blackbox test --suite examples/refund.yaml
+blackbox test --suite examples/refund.yaml --format json
+blackbox test --suite examples/refund.yaml --format junit --out report.xml
 ```
 
 Для запуска из сборки используйте `target/debug/blackbox`, для fixture — `target/debug/mcp-fixture`. При заданном `CARGO_TARGET_DIR` бинарники находятся в нём. Установка CLI: `cargo install --path . --bin blackbox --locked`.
@@ -38,6 +42,58 @@ blackbox inspect --recording session.jsonl
 - Ответы и серверные notifications выдаются в записанном порядке после принятия предшествующих входящих сообщений. Ответ получает текущий ID клиента. Параллельные запросы могут завершаться не по порядку; числовой `2` и строковый `"2"` различаются.
 - Неизвестный метод, другие параметры, другой порядок, лишний повтор или повтор ID ещё активного запроса приводят к отказу. Для валидного запроса возвращается JSON-RPC error `-32001`, затем процесс завершается с кодом 1. Для notifications ответ не создаётся. EOF до конца записи также считается ошибкой.
 - Неполные записи, неподдерживаемая schema, неверная корреляция, смешанные session id и неоднозначный JSON с дублирующимися ключами отклоняются. Нет fallback к live-серверу.
+
+## Бизнес-инварианты и test runner
+
+`blackbox test` читает YAML suite и проверяет завершённые локальные JSONL-записи. Он не запускает агента или original server, не вызывает tools и не делает сетевых запросов. Это анализ зафиксированного поведения. Для запуска произвольного агента потребуется следующий слой orchestration; автоматический pipeline «agent command → recording → assertions» пока представлен только конкретным refund-demo.
+
+Готовый пример — `examples/refund.yaml`, запись в `examples/refund/recordings/good.jsonl`. Пути recording разрешаются относительно YAML-файла, а не текущего каталога. У каждого кейса — уникальное публичное имя, локальная запись и непустой список правил с уникальными `id`:
+
+```yaml
+schema_version: 1
+cases:
+  - name: approved_refund
+    recording: refund/recordings/good.jsonl
+    assertions:
+      - id: refund_once
+        kind: call_count
+        tool: issue_refund
+        min: 1
+        max: 1
+      - id: eligible_before_refund
+        kind: requires
+        tool: issue_refund
+        prior:
+          tool: check_refund_eligibility
+          match_argument: /order_id
+        pointer: /eligible
+        equals: true
+```
+
+Четыре вида правил:
+
+- `call_count`: общее количество запросов указанного tool, включая неуспешные попытки, должно попадать в `[min, max]`. Оба предела обязательны. Для запрета вызова задайте `min: 0, max: 0`.
+- `requires`: для каждого целевого вызова находит последний предыдущий запрос `prior.tool` с точно тем же значением `prior.match_argument` в arguments. Его успешный ответ обязан завершиться **до** целевого запроса. `pointer` внутри `result.structuredContent` должен существовать и точно равняться `equals`. Новый pending/отрицательный ответ не позволяет использовать старое разрешение.
+- `argument_limit`: та же привязка к последнему prerequisite и его завершению. `argument` выбирает сумму из arguments целевого вызова, `limit` — максимум из prerequisite `result.structuredContent`. Оба значения должны быть unsigned integer (`u64`), сумма не больше лимита. Используйте целые центы: float, отрицательные, null и отсутствующие значения отклоняются. Это лимит каждого вызова; суммарный лимит серии пока не реализован.
+- `result_equals`: собственный успешный ответ каждого целевого tool должен содержать указанное значение `pointer` в `result.structuredContent`. Ответы коррелируются по request sequence, в том числе при параллельных вызовах.
+
+`isError: true` и JSON-RPC errors не являются успешными ответами. JSON pointers используют RFC 6901 (`~0`, `~1`), типы не приводятся друг к другу. Привязка prerequisite поддерживает один scalar argument pointer с одинаковым путём в обоих вызовах; cross-field/composite joins пока отсутствуют. Все правила, кроме `call_count`, условны: при отсутствии целевого вызова они проходят. Для обязательного действия добавляйте `call_count` с `min: 1`.
+
+Exit codes: **0** — все кейсы прошли; **1** — нарушен хотя бы один инвариант; **2** — ошибка suite/записи, redaction или вывода отчёта. Если есть и нарушения, и ошибки, приоритет у 2. Кейсы исполняются независимо, ошибка одного не скрывает остальные. Отчёт содержит assertion ID, tool, request sequence и фиксированный reason code; аргументы, ожидаемые/фактические значения и payload не печатаются. `--out` создаёт только новый файл, на Unix с `0600`. JSON включает полный `failure_count` и до 100 деталей на кейс (`truncated`); текст/JUnit также ограничены этими деталями.
+
+Suite ограничен 256 KiB, 64 кейсами, 64 правилами на кейс; trace — 64 MiB и 10000 tool calls. YAML anchors/aliases, merge keys, includes, неизвестные поля/правила, дубликаты ключей и неподдерживаемые tags отклоняются. Нет shell/eval, environment interpolation или tag-driven object execution. Используется [serde-saphyr 2.2 с ограничениями parser budget](https://docs.rs/serde-saphyr/2.2.0/serde_saphyr/struct.Options.html), без features include/properties/robotics. Входные файлы должны быть regular files. Проверка не является OS sandbox против одновременной подмены локальных файлов.
+
+Любая redaction делает запись ошибкой runner, даже если изменённые поля не относятся к правилу. Нет wildcard-подстановки удалённых значений. Числовые synthetic fixtures позволяют продемонстрировать полный путь без ослабления политики секретов.
+
+## Refund demo
+
+```sh
+python3 scripts/refund_demo.py
+```
+
+Детерминированный toy-agent общается через настоящий `blackbox record` и stdio с локальным stateless MCP fixture. Только synthetic order `1001`, суммы в центах, никаких платежей или AI API. Fixture намеренно принимает unsafe requests: ошибки ловит offline runner. Хороший агент проверяет order/eligibility и возвращает 2500 из разрешённых 5000 центов. Три регрессии отдельно пропускают eligibility, возвращают 5001 цент или делают два refund.
+
+Demo сохраняет новые записи и JSON/JUnit-отчёты в уникальном `work/refund-demo-*`. Он требует exit 0 у хорошего кейса и exit 1 с **конкретными assertion ID** у каждого плохого. Завершающий PASS означает, что все ожидаемые регрессии обнаружены; плохие кейсы runner при этом остаются failed. В CI отдельно запускаются committed good suite и этот demo на Linux/macOS.
 
 ## Redaction и граница безопасности
 
@@ -57,7 +113,7 @@ blackbox inspect --recording session.jsonl
 - Replay проверяет полный порядок событий, не моделирует состояние бизнеса и не воспроизводит время задержек. Изменение планировщика агента может привести к отказу даже при тех же вызовах.
 - Запись до 64 MiB загружается в память; writer не вращает файлы. На Unix запись создаётся с правами `0600`; Windows ACL отдельно не настраивается. Сохраняются sanitized payload и sequence, а не исходное форматирование строк. Wire forwarding сохраняет исходные байты.
 - На EOF закрывается stdin ребёнка, ожидается до 3 секунд, затем ребёнок принудительно завершается и reap-ится. Очистка дерева внуков, SIGTERM escalation и восстановление после crash не реализованы. Обрыв при незавершённых запросах делает запись непригодной для replay. Полностью завершённый префикс без pending-запросов неотличим от короткой сессии: отдельного commit-footer нет.
-- Нет Web UI, облака, PostgreSQL, runtime policy enforcement, AI-анализа, stateful simulator и бизнес-assertions.
+- Нет Web UI, облака, PostgreSQL, runtime policy enforcement, AI-анализа и stateful simulator. Assertions проверяют transcript после выполнения, а не предотвращают live side effects.
 
 ## Проверки
 
@@ -79,4 +135,4 @@ GitHub Actions запускает отдельные проверки форма
 
 Первоначальная загрузка существующего коммита — bootstrap `main`. CI/CD добавляется следующим PR. Защита `main` на GitHub должна требовать PR, успешный check `CI`, актуальность ветки и разрешённые discussions; force push и удаление `main` запрещены. Применимость серверных ограничений к приватному репозиторию зависит от GitHub-плана; наличие workflow само по себе не включает branch protection.
 
-Следующий продуктовый этап: YAML assertions, test runner и локальный refund-agent demo. Транспортный MVP пока не проверяет бизнес-инварианты.
+Следующий продуктовый этап: универсальный agent command runner с deadlines и изоляцией тестов, более удобные безопасные synthetic fixtures и интеграция с реальным агентом. Изменения strict replay/redaction требуют отдельного дизайна.
