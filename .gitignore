@@ -4,6 +4,7 @@
 *.jsonl
 !examples/session.jsonl
 !examples/refund/recordings/*.jsonl
+!examples/openai_agents/recordings/*.jsonl
 .idea/
 .DS_Store
 __pycache__/

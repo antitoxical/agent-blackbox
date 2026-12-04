@@ -109,14 +109,18 @@ pub async fn run(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let suite = suite::read(path)?;
-        // Resolve an explicit executable path before changing the child's cwd.
+        // Make an explicit executable path absolute before changing cwd, but
+        // preserve symlinks: Python virtualenvs depend on the invoked path.
         // Bare executable names retain PATH lookup semantics.
         let mut command = command.to_vec();
         if Path::new(&command[0]).components().count() > 1 {
-            command[0] = Path::new(&command[0])
-                .canonicalize()
-                .map_err(|_| anyhow::anyhow!("cannot resolve agent executable"))?
-                .into_os_string();
+            let executable = Path::new(&command[0]);
+            command[0] = if executable.is_absolute() {
+                executable.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(executable)
+            }
+            .into_os_string();
         }
         let root = artifacts(output)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));

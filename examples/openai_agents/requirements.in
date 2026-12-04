@@ -1,0 +1,8 @@
+# Optional example dependencies; the Rust CLI has no Python dependency.
+openai-agents==0.26.2
+# Keep the initialization-based protocol used by this fixture explicit.
+mcp==1.30.0
+# cryptography 49 removed Intel macOS support/wheels. This offline example does
+# not use the HTTP/JWT authentication dependency; keep its last Intel wheel.
+cryptography==48.0.1; sys_platform == "darwin" and platform_machine == "x86_64"
+cryptography==51.0.1; sys_platform != "darwin" or platform_machine != "x86_64"

@@ -68,6 +68,14 @@ jobs:
           python3 scripts/refund_demo.py
       - name: Run standalone agents with mock tools, assertions and deadlines
         run: python3 scripts/runner_demo.py
+      - name: Install optional SDK example from the hashed dependency lock
+        run: |
+          python3 -m venv work/sdk-venv
+          work/sdk-venv/bin/python -m pip --disable-pip-version-check install --only-binary=:all: --require-hashes -r examples/openai_agents/requirements.lock
+      - name: Check SDK adapter pipes, cancellation and offline tripwire
+        run: work/sdk-venv/bin/python -W error::ResourceWarning -m unittest discover -s tests/openai_agents -v
+      - name: Run real Agents SDK against strict local MCP mock
+        run: work/sdk-venv/bin/python scripts/openai_agents_demo.py
       - name: Save refund JSON and JUnit reports
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -77,6 +85,7 @@ jobs:
             work/refund-demo-*/*.xml
             work/refund-demo-*/*.json
             work/run-demo-*/*/report.json
+            work/sdk-demo-*/*/report.json
           if-no-files-found: warn
           retention-days: 14
 
