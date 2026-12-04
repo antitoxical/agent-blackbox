@@ -131,6 +131,8 @@ JSON добавляет `artifacts` и `case.execution`: `outcome`, `agent_exit_
 
 Это отдельный optional Python example, Rust CLI не получает новых runtime dependencies. Нужен Python 3.12+; зависимости `openai-agents==0.26.2`, `mcp==1.30.0` и транзитивные пакеты закреплены с SHA-256 в `examples/openai_agents/requirements.lock`.
 
+Для macOS Intel отдельно закреплён `cryptography==48.0.1`: начиная с 49 upstream [убрал поддержку и wheels x86_64 macOS](https://cryptography.io/en/stable/changelog/#v49-0-0). На ARM64/Linux используется обычная ветка lock. Эта транзитивная HTTP/JWT-зависимость не используется offline примером; установка остаётся из проверяемых wheels, без неявной сборки C/Rust расширений.
+
 ```sh
 mkdir -p work
 python3 -m venv work/sdk-venv
