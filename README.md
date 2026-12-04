@@ -1,6 +1,6 @@
 # AgentBlackBox
 
-AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.3 добавляет запуск агента со strict mock и проверку новой наблюдаемой сессии. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
+AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.4 добавляет адаптер OpenAI Agents SDK с проверяемым offline demo; версия 0.3 добавила запуск агента со strict mock и проверку новой наблюдаемой сессии. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
 
 ## Быстрый запуск
 
@@ -109,7 +109,7 @@ python3 scripts/runner_demo.py
 
 В `run` поле `case.recording` обозначает **reference fixture**. Runner валидирует его, создаёт встроенный strict replay (без server subprocess/network API), запускает команду из CLI и записывает фактические сообщения в новый `session.jsonl`. Assertions проверяют runner-owned sanitized observations из памяти, а не baseline. После завершения агента дополнительно проверяется соответствие файла наблюдения этой копии; подмена/повреждение записи — ошибка. Файл не является криптографически подписанным аудитом.
 
-Команда и аргументы передаются после `--`, без shell/eval и без executable fields в YAML. Явный путь к executable разрешается относительно исходного cwd до запуска; остальные аргументы передаются без изменений, поэтому пути в них должны быть абсолютными. Bare executable names ищутся через PATH. Программа, argv и окружение не пишутся в отчёт. Агент получает `BLACKBOX_CASE_NAME` (публичная метка) и `BLACKBOX_CASE_DIR` (его рабочий каталог); эти значения не содержат fixture payload.
+Команда и аргументы передаются после `--`, без shell/eval и без executable fields в YAML. Явный путь к executable становится абсолютным относительно исходного cwd до запуска, с сохранением символьных ссылок (важно для Python virtualenv); остальные аргументы передаются без изменений, поэтому пути в них должны быть абсолютными. Bare executable names ищутся через PATH. Программа, argv и окружение не пишутся в отчёт. Агент получает `BLACKBOX_CASE_NAME` (публичная метка) и `BLACKBOX_CASE_DIR` (его рабочий каталог); эти значения не содержат fixture payload.
 
 Кейсы исполняются последовательно в отдельных private cwd. `--artifacts` принимает только **новый** каталог с существующим parent; повторное использование отклоняется. По умолчанию создаётся сохраняемый random temp directory, путь выводится в отчёте. Структура — `case-0001/session.jsonl`, `case-0002/session.jsonl` и т.д.; case names никогда не используются как пути. На Unix корень имеет `0700`, recording — `0600`. Cwd `case-N/work` удаляется после остановки процессов. При ошибке cleanup он может остаться с файлами, которые записал сам агент; это не автоматически redacted данные. CI загружает только явно выбранные отчёты, не весь workspace.
 
@@ -126,6 +126,34 @@ JSON добавляет `artifacts` и `case.execution`: `outcome`, `agent_exit_
 Строгий mock не отвечает на неизвестный запрос для продолжения сценария: несовпадение сразу завершает кейс. Если агент превысил сумму относительно good fixture, результат — `replay_mismatch`. Чтобы отдельно проверить инвариант при совпадающем replay, runner-demo создаёт явно unsafe **локальную synthetic fixture**, совпадающую с плохим агентом. Replay тогда проходит, а assertions новой записи дают `assertion_failed`. Это не fallback к настоящему серверу и не ослабление matching/redaction.
 
 `runner_demo.py` проверяет пять исходов: good, mismatch, assertion failure, timeout и crash. Тесты дополнительно проверяют cancellation, descendants (включая TERM-ignoring child и ранний exit лидера), fresh cwd, recording tampering, malformed stdout, stderr secrecy, out-of-order IDs и большие двунаправленные frames. Основные API сверены с [Tokio process](https://docs.rs/tokio/latest/tokio/process/struct.Command.html#method.process_group) и [POSIX waitid](https://pubs.opengroup.org/onlinepubs/9699919799/functions/waitid.html).
+
+## OpenAI Agents SDK adapter (0.4)
+
+Это отдельный optional Python example, Rust CLI не получает новых runtime dependencies. Нужен Python 3.12+; зависимости `openai-agents==0.26.2`, `mcp==1.30.0` и транзитивные пакеты закреплены с SHA-256 в `examples/openai_agents/requirements.lock`.
+
+```sh
+mkdir -p work
+python3 -m venv work/sdk-venv
+work/sdk-venv/bin/python -m pip install --only-binary=:all: --require-hashes -r examples/openai_agents/requirements.lock
+cargo build --locked --bin blackbox
+target/debug/blackbox run --suite examples/openai_agents/refund.yaml -- "$PWD/work/sdk-venv/bin/python" "$PWD/examples/openai_agents/refund_agent.py"
+work/sdk-venv/bin/python scripts/openai_agents_demo.py
+work/sdk-venv/bin/python -W error::ResourceWarning -m unittest discover -s tests/openai_agents -v
+```
+
+`examples/openai_agents/stdio_mcp.py` предоставляет `BlackboxMCPServer`, реализацию публичного интерфейса SDK `MCPServer`. Используйте его в `async with`, затем передайте в `Agent(mcp_servers=[server])`. Адаптер подключает официальный MCP `ClientSession` к унаследованным stdin/stdout: handshake, notifications, discovery, типизированные tool results и корреляцию параллельных ID выполняет MCP SDK. Список tools кешируется, `notifications/tools/list_changed` сбрасывает кеш; повторные pagination cursors и превышение лимитов отклоняются. Prompts/resources, tasks и server-initiated interactions не входят в контракт этого примера. Никаких URL, server commands, fixture paths, retry или fallback в адаптере нет. Нужна отдельная запись именно этого клиента: старый toy-agent не посылал `tools/list` и использовал другой `clientInfo`.
+
+`refund_agent.py` использует настоящий `Agent` и `Runner.run`: SDK получает tools через discovery, преобразует их в function tools, выполняет вызовы и передаёт результаты обратно модели. `RefundModel` — детерминированная локальная реализация интерфейса `Model`; она выдаёт tool calls и читает результаты, сама MCP tools не вызывает. Это проверка интеграции SDK и бизнес-инвариантов, **не оценка качества LLM**. API-ключ и model endpoint не нужны. Live LLM режим не добавлен.
+
+Перед SDK imports example сохраняет отдельный stdout descriptor для MCP и перенаправляет обычный Python stdout в stderr. Финальный ответ агента и любые обычные `print()` не попадают в протокол или JSONL. Tracing отключён глобально и в `RunConfig`, логирование model/tool data отключено. При ошибке выводится фиксированное сообщение без traceback/payload.
+
+Demo сначала записывает этот SDK-клиент через `blackbox record` и bundled `fixture_server.py`, затем запускает его через `blackbox run`. Fixture server — локальный stateless MCP server с synthetic order `1001`, целыми суммами и typed `structuredContent`; он не используется в `run/replay`. Хорошая запись включена в `examples/openai_agents/recordings/good.jsonl`; она проходит обычную redaction с нулём изменений. Нет разрешения сохранять произвольный текст или подставлять удалённые секреты.
+
+Проверяются восемь запусков: committed fixture, свежая записанная fixture, несовпадение суммы, нарушение инварианта на совпадающей unsafe fixture, пропуск eligibility, повторный refund, ошибка модели и таймаут. Все SDK-процессы demo запускаются через `tests/fixtures/no_network.py`: Python audit hook запрещает попытки network/process I/O и завершает запуск с ошибкой, даже если библиотека поймала исключение. Отдельный тест подтверждает, что сам hook работает. Это regression tripwire для данного Python example, **не OS sandbox** и не гарантия против произвольного native code. Установка зависимостей/Cargo build могут обращаться к сети; исполняемый SDK example в demo не должен даже пытаться.
+
+Отчёты и sanitized traces сохраняются в новом `work/sdk-demo-*`. CI выполняет SDK tests и demo на Linux/macOS, загружает только отчёты. Чтобы подключить свой агент, замените локальную модель/инструкции в примере, сохранив `BlackboxMCPServer`, резервирование stdout и отключение tracing. Сетевая модель в пользовательском коде будет делать собственные запросы; AgentBlackBox не превращает её в offline модель и не перенастраивает автоматически уже созданные `MCPServerStdio`/HTTP clients.
+
+API сверены с [официальным MCP guide Agents SDK](https://openai.github.io/openai-agents-python/mcp/), [интерфейсом Model](https://openai.github.io/openai-agents-python/ref/models/interface/) и [MCP ClientSession v1.30.0](https://github.com/modelcontextprotocol/python-sdk/blob/v1.30.0/src/mcp/client/session.py). Для этого initialization-based fixture MCP package закреплён на v1; автоматический переход на v2 discovery не выполняется. Обновление lock: `uv pip compile examples/openai_agents/requirements.in --universal --python-version 3.12 --generate-hashes --no-emit-index-url --output-file examples/openai_agents/requirements.lock`, затем повторные SDK tests/demo.
 
 ## Redaction и граница безопасности
 
@@ -165,6 +193,6 @@ GitHub Actions запускает отдельные проверки форма
 
 После успешного CI в `main` delivery jobs собирают нативные release-бинарники Linux x86_64 и macOS x86_64, проверяют их запуск и создают архивы с README, MIT LICENSE и SHA-256. На macOS дополнительно cross-компилируется ARM64-архив; на Intel runner его запуск не проверяется, и это явно указывается в логе. Исходный срез прошёл ARM64-тесты локально; нативная ARM64-проверка каждого нового изменения в CI пока не гарантируется. Архивы доступны как Actions artifacts 14 дней. Команда для локальной проверки упаковки: `python3 scripts/package.py` (Python 3.12+). Публикация GitHub Release, crates.io и развёртывание сервиса в этом этапе не выполняются.
 
-Первоначальная загрузка существующего коммита — bootstrap `main`. CI/CD добавляется следующим PR. Защита `main` на GitHub должна требовать PR, успешный check `CI`, актуальность ветки и разрешённые discussions; force push и удаление `main` запрещены. Применимость серверных ограничений к приватному репозиторию зависит от GitHub-плана; наличие workflow само по себе не включает branch protection.
+Изменения проходят через feature branch и PR; CI/CD уже настроен. Защита `main` на GitHub должна требовать PR, успешный check `CI`, актуальность ветки и разрешённые discussions; force push и удаление `main` запрещены. Применимость серверных ограничений к приватному репозиторию зависит от GitHub-плана; наличие workflow само по себе не включает branch protection.
 
-Следующий продуктовый этап: SDK/MCP-config адаптер для одного реального агента, удобное безопасное создание synthetic fixtures и отдельно спроектированная opt-in OS sandbox. Изменения strict replay/redaction требуют отдельного дизайна.
+Следующий продуктовый этап: удобное безопасное создание synthetic fixtures с явным происхождением, расширение проверки на пользовательский SDK-проект и отдельно спроектированная opt-in OS sandbox. Изменения strict replay/redaction требуют отдельного дизайна.

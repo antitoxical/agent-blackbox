@@ -97,6 +97,38 @@ fn good_adapter_runs_against_mock_and_captures_fresh_sanitized_session() {
 }
 
 #[test]
+fn explicit_executable_symlink_keeps_invocation_path_after_changing_cwd() {
+    use std::os::unix::{fs::PermissionsExt, fs::symlink};
+    for absolute in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let suite = prepare(dir.path());
+        let executable = dir.path().join("adapter-real");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\ncase \"$0\" in */adapter-link) exec python3 \"$1\";; *) exit 7;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("adapter-link");
+        symlink("adapter-real", &link).unwrap();
+        let invoked = if absolute {
+            link
+        } else {
+            PathBuf::from("./adapter-link")
+        };
+        let output = Command::new(BIN)
+            .args(["run", "--suite"])
+            .arg(suite)
+            .args(["--format", "json", "--", invoked.to_str().unwrap()])
+            .arg(Path::new(ROOT).join("scripts/refund_agent.py"))
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        checked(output, 0, "passed");
+    }
+}
+
+#[test]
 fn exit_mismatch_protocol_and_deadline_have_distinct_outcomes() {
     for (mode, code, outcome) in [
         ("over-limit", 1, "replay_mismatch"),
