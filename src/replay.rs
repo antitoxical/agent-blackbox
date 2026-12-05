@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use tokio::io::BufReader;
 
 use crate::{
+    fixture,
     protocol::{self, Id},
-    recording::{Correlator, Direction, Entry, SCHEMA_VERSION},
+    recording::{Correlator, Direction, Entry},
 };
 
 const MAX_RECORDING: u64 = 64 * 1024 * 1024;
@@ -49,10 +50,7 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
         let entry: Entry = crate::strict_json::parse(&line)
             .and_then(|value| Ok(serde_json::from_value(value)?))
             .map_err(|_| anyhow::anyhow!("invalid recording entry at line {}", index + 1))?;
-        ensure!(
-            entry.schema_version == SCHEMA_VERSION,
-            "unsupported recording schema"
-        );
+        fixture::validate_metadata(&entry)?;
         ensure!(entry.sequence == index as u64 + 1, "invalid sequence");
         ensure!(
             uuid::Uuid::parse_str(&entry.session_id).is_ok(),
@@ -60,11 +58,13 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
         );
         if let Some(first) = entries.first() {
             ensure!(entry.session_id == first.session_id, "mixed sessions");
+            same_origin(first, &entry)?;
         }
         // Redacted messages need not conform to their original schema (a secret
         // object can be replaced by a string). Validate unredacted messages only.
         if entry.redacted == 0 {
             protocol::validate(&entry.message)?;
+            fixture::validate_public_data(&entry)?;
         }
         let expected = correlation.observe(entry.direction, &entry.message, entry.sequence)?;
         ensure!(
@@ -89,6 +89,11 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
 }
 
 pub fn ready(entries: &[Entry]) -> Result<()> {
+    let first = entries.first().context("empty recording")?;
+    for entry in entries {
+        fixture::validate_metadata(entry)?;
+        same_origin(first, entry)?;
+    }
     ensure!(
         entries.iter().all(|e| e.redacted == 0),
         "recording contains redacted data; exact replay is unavailable (no secret substitution)"
@@ -109,6 +114,25 @@ pub fn ready(entries: &[Entry]) -> Result<()> {
             .is_some()),
         "ID-referencing notifications require remapping unsupported by this replay MVP"
     );
+    for entry in entries {
+        fixture::validate_public_data(entry)?;
+    }
+    Ok(())
+}
+
+fn same_origin(first: &Entry, entry: &Entry) -> Result<()> {
+    ensure!(
+        first.schema_version == entry.schema_version,
+        "mixed recording schemas"
+    );
+    ensure!(
+        match (&first.provenance, &entry.provenance) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_origin(b),
+            _ => false,
+        },
+        "mixed recording provenance"
+    );
     Ok(())
 }
 
@@ -118,7 +142,10 @@ pub fn inspect(path: &Path) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": entries[0].schema_version,
+            "origin": entries[0].provenance.as_ref().map_or("recorded", |p| p.kind()),
+            "fixture_name": entries[0].provenance.as_ref().map(|p| p.name()),
+            "fixture_session_id": entries[0].provenance.as_ref().and_then(|p| p.fixture_session_id()),
             "session_id": entries[0].session_id,
             "events": entries.len(),
             "requests": entries.iter().filter(|e| e.request_sequence == Some(e.sequence)).count(),
@@ -151,12 +178,21 @@ impl Replay {
     }
 
     pub fn drain(&mut self) -> Result<Vec<Value>> {
+        Ok(self
+            .drain_entries()?
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect())
+    }
+
+    /// Internal evidence for Recorder: cloned validated events with live wire IDs.
+    pub(crate) fn drain_entries(&mut self) -> Result<Vec<Entry>> {
         let mut output = Vec::new();
         while let Some(entry) = self.entries.get(self.cursor) {
             if entry.direction == Direction::ClientToServer {
                 break;
             }
-            let mut message = entry.message.clone();
+            let mut event = entry.clone();
             if let Some(sequence) = entry.request_sequence {
                 let id = self
                     .live_ids
@@ -164,15 +200,24 @@ impl Replay {
                     .context("response reached before request")?;
                 self.pending
                     .remove(&protocol::id(&json!({"id": id}))?.context("missing ID")?);
-                message["id"] = id;
+                event.message["id"] = id;
             }
-            output.push(message);
+            output.push(event);
             self.cursor += 1;
         }
         Ok(output)
     }
 
     pub fn accept(&mut self, message: &Value) -> Result<Vec<Value>> {
+        Ok(self
+            .accept_entry(message)?
+            .1
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect())
+    }
+
+    pub(crate) fn accept_entry(&mut self, message: &Value) -> Result<(Entry, Vec<Entry>)> {
         protocol::validate(message)?;
         let entry = self
             .entries
@@ -202,8 +247,9 @@ impl Replay {
             self.pending.insert(id, entry.sequence);
             self.live_ids.insert(entry.sequence, message["id"].clone());
         }
+        let accepted = entry.clone();
         self.cursor += 1;
-        self.drain()
+        Ok((accepted, self.drain_entries()?))
     }
 
     pub fn finish(&self) -> Result<()> {

@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use serde_json::Value;
 
-const MARKER: &str = "[REDACTED]";
+pub(crate) const MARKER: &str = "[REDACTED]";
 
 fn sensitive_key(key: &str) -> bool {
     let key: String = key
@@ -53,10 +55,36 @@ impl Redactor {
     }
 
     pub fn redact(&self, value: &mut Value) -> usize {
-        self.visit(value, &mut Vec::new())
+        self.visit(value, &mut Vec::new(), &HashSet::new())
     }
 
-    fn visit(&self, value: &mut Value, path: &mut Vec<String>) -> usize {
+    pub(crate) fn contains_secret(&self, text: &str) -> bool {
+        self.known_secrets
+            .iter()
+            .any(|secret| text.contains(secret))
+    }
+
+    /// Only for validated synthetic declarations, after exact message matching.
+    /// Sensitive keys and known environment values still always take priority.
+    pub(crate) fn redact_declared(&self, value: &mut Value, pointers: &[String]) -> usize {
+        let paths = pointers
+            .iter()
+            .map(|p| {
+                p[1..]
+                    .split('/')
+                    .map(|s| s.replace("~1", "/").replace("~0", "~"))
+                    .collect()
+            })
+            .collect();
+        self.visit(value, &mut Vec::new(), &paths)
+    }
+
+    fn visit(
+        &self,
+        value: &mut Value,
+        path: &mut Vec<String>,
+        declared: &HashSet<Vec<String>>,
+    ) -> usize {
         match value {
             Value::Object(object) => object
                 .iter_mut()
@@ -66,7 +94,7 @@ impl Redactor {
                         1
                     } else {
                         path.push(key.clone());
-                        let count = self.visit(value, path);
+                        let count = self.visit(value, path, declared);
                         path.pop();
                         count
                     }
@@ -77,7 +105,7 @@ impl Redactor {
                 .enumerate()
                 .map(|(i, value)| {
                     path.push(i.to_string());
-                    let count = self.visit(value, path);
+                    let count = self.visit(value, path, declared);
                     path.pop();
                     count
                 })
@@ -99,11 +127,9 @@ impl Redactor {
                     ) || (matches!(p.as_slice(), ["result", "tools", _, "inputSchema", ..])
                         && (p.last() == Some(&"type")
                             || p.get(p.len().saturating_sub(2)) == Some(&"required")));
-                let secret = self
-                    .known_secrets
-                    .iter()
-                    .any(|secret| text.contains(secret));
-                if !public || !identifier(text) || secret {
+                if (!(public && identifier(text)) && !declared.contains(&*path))
+                    || self.contains_secret(text)
+                {
                     *value = Value::String(MARKER.into());
                     1
                 } else {

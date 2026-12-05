@@ -76,6 +76,8 @@ jobs:
         run: work/sdk-venv/bin/python -W error::ResourceWarning -m unittest discover -s tests/openai_agents -v
       - name: Run real Agents SDK against strict local MCP mock
         run: work/sdk-venv/bin/python scripts/openai_agents_demo.py
+      - name: Build authored text fixtures and check real SDK observations
+        run: work/sdk-venv/bin/python scripts/fixture_demo.py
       - name: Save refund JSON and JUnit reports
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -86,6 +88,7 @@ jobs:
             work/refund-demo-*/*.json
             work/run-demo-*/*/report.json
             work/sdk-demo-*/*/report.json
+            work/fixture-demo-*/*/report.json
           if-no-files-found: warn
           retention-days: 14
 
