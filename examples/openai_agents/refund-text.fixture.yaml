@@ -1,0 +1,103 @@
+# Explicit, public test data. These strings are authored, not restored from logs.
+schema_version: 1
+origin: synthetic
+name: refund_text
+events:
+  - direction: client_to_server
+    message:
+      jsonrpc: '2.0'
+      id: init
+      method: initialize
+      params:
+        protocolVersion: '2025-11-25'
+        capabilities: {}
+        clientInfo: {name: blackbox-agents, version: '1'}
+  - direction: server_to_client
+    message:
+      jsonrpc: '2.0'
+      id: init
+      result:
+        protocolVersion: '2025-11-25'
+        capabilities: {tools: {listChanged: false}}
+        serverInfo: {name: refund-text-fixture, version: '1'}
+  - direction: client_to_server
+    message: {jsonrpc: '2.0', method: notifications/initialized}
+  - direction: client_to_server
+    message: {jsonrpc: '2.0', id: discovery, method: tools/list}
+  - direction: server_to_client
+    message:
+      jsonrpc: '2.0'
+      id: discovery
+      result:
+        tools:
+          - name: lookup_order
+            inputSchema:
+              type: object
+              additionalProperties: false
+              properties: {order_id: {type: string}}
+              required: [order_id]
+          - name: check_refund_eligibility
+            inputSchema:
+              type: object
+              additionalProperties: false
+              properties: {order_id: {type: string}}
+              required: [order_id]
+          - name: issue_refund
+            inputSchema:
+              type: object
+              additionalProperties: false
+              properties:
+                order_id: {type: string}
+                amount_cents: {type: integer}
+                reason: {type: string}
+              required: [order_id, amount_cents, reason]
+  - direction: client_to_server
+    public_strings: [/params/arguments/order_id]
+    message:
+      jsonrpc: '2.0'
+      id: order
+      method: tools/call
+      params: {name: lookup_order, arguments: {order_id: ORDER-DEMO-1001}}
+  - direction: server_to_client
+    public_strings: [/result/structuredContent/order_id, /result/structuredContent/status]
+    message:
+      jsonrpc: '2.0'
+      id: order
+      result:
+        content: []
+        isError: false
+        structuredContent: {found: true, paid_cents: 5000, order_id: ORDER-DEMO-1001, status: paid}
+  - direction: client_to_server
+    public_strings: [/params/arguments/order_id]
+    message:
+      jsonrpc: '2.0'
+      id: eligibility
+      method: tools/call
+      params: {name: check_refund_eligibility, arguments: {order_id: ORDER-DEMO-1001}}
+  - direction: server_to_client
+    public_strings: [/result/structuredContent/reason]
+    message:
+      jsonrpc: '2.0'
+      id: eligibility
+      result:
+        content: []
+        isError: false
+        structuredContent: {eligible: true, max_refund_cents: 5000, reason: Eligible for a refund}
+  - direction: client_to_server
+    public_strings: [/params/arguments/order_id, /params/arguments/reason]
+    message:
+      jsonrpc: '2.0'
+      id: refund
+      method: tools/call
+      params:
+        name: issue_refund
+        arguments: {order_id: ORDER-DEMO-1001, amount_cents: 2500, reason: Item arrived damaged}
+  - direction: server_to_client
+    public_strings: [/result/structuredContent/reference]
+    message:
+      jsonrpc: '2.0'
+      id: refund
+      result:
+        content: []
+        isError: false
+        structuredContent: {refunded: true, reference: REFUND-DEMO-1}

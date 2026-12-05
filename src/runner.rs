@@ -159,7 +159,7 @@ mod unix {
     use crate::{
         process_group::Group,
         protocol,
-        recording::{Direction, Recorder},
+        recording::{Direction, Entry, Recorder},
         replay::{self, Replay},
         suite::{Case, CaseReport},
     };
@@ -180,19 +180,19 @@ mod unix {
     async fn emit(
         writer: &mut (impl AsyncWrite + Unpin),
         recorder: &Shared,
-        messages: Vec<serde_json::Value>,
+        messages: Vec<Entry>,
     ) -> std::result::Result<(), Outcome> {
         for message in messages {
             // A prerequisite is complete only after its full frame has been
             // written. The reader and writer futures share one task, so this
             // append cannot be interleaved with another observed client frame.
-            protocol::write_message(writer, &message)
+            protocol::write_message(writer, &message.message)
                 .await
                 .map_err(|_| Outcome::AgentIoError)?;
             recorder
                 .lock()
                 .map_err(|_| Outcome::RecordingError)?
-                .append(Direction::ServerToClient, &message)
+                .append_matched(Direction::ServerToClient, &message.message, &message)
                 .map_err(|_| Outcome::RecordingError)?;
         }
         Ok(())
@@ -208,7 +208,10 @@ mod unix {
         // once, so this queue is bounded by fixture size rather than a message
         // count. A slow response reader must not block pipelined agent writes.
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        for message in replay.drain().map_err(|_| Outcome::FixtureInvalid)? {
+        for message in replay
+            .drain_entries()
+            .map_err(|_| Outcome::FixtureInvalid)?
+        {
             sender.send(message).map_err(|_| Outcome::AgentIoError)?;
         }
         let writer_recorder = Arc::clone(&recorder);
@@ -226,19 +229,20 @@ mod unix {
                 .map_err(|_| Outcome::AgentProtocolError)?
             {
                 let message = protocol::parse(&bytes).map_err(|_| Outcome::AgentProtocolError)?;
-                let responses = replay.accept(&message);
+                let responses = replay.accept_entry(&message);
                 if responses.is_err() {
                     if let Ok(mut recorder) = recorder.lock() {
                         let _ = recorder.append(Direction::ClientToServer, &message);
                     }
                     return Err(Outcome::ReplayMismatch);
                 }
+                let (reference, responses) = responses.map_err(|_| Outcome::ReplayMismatch)?;
                 recorder
                     .lock()
                     .map_err(|_| Outcome::RecordingError)?
-                    .append(Direction::ClientToServer, &message)
+                    .append_matched(Direction::ClientToServer, &message, &reference)
                     .map_err(|_| Outcome::RecordingError)?;
-                for message in responses.map_err(|_| Outcome::ReplayMismatch)? {
+                for message in responses {
                     sender.send(message).map_err(|_| Outcome::AgentIoError)?;
                 }
             }
@@ -283,6 +287,7 @@ mod unix {
             if entries.iter().any(|e| e.redacted != 0) {
                 return Err(Outcome::FixtureRedacted);
             }
+            let reference = entries[0].clone();
             let replay = Replay::new(entries).map_err(|_| Outcome::FixtureUnsupported)?;
             let relative = format!("case-{:04}", index + 1);
             let directory = root.join(&relative);
@@ -291,7 +296,7 @@ mod unix {
             std::fs::create_dir(&cwd).map_err(|_| Outcome::RecordingError)?;
             workspace = Some(cwd.clone());
             let recorder = Arc::new(Mutex::new(
-                Recorder::capturing(&directory.join("session.jsonl"))
+                Recorder::capturing(&directory.join("session.jsonl"), &reference)
                     .map_err(|_| Outcome::RecordingError)?,
             ));
             execution.recording = Some(format!("{relative}/session.jsonl"));

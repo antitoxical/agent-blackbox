@@ -22,6 +22,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Build explicitly authored synthetic test data; never import live traces.
+    Fixture {
+        #[command(subcommand)]
+        command: FixtureCommand,
+    },
     /// Run an agent using the stdio-client adapter and a local strict mock.
     Run {
         #[arg(long)]
@@ -67,20 +72,40 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum FixtureCommand {
+    /// Validate a local YAML spec and create a new provenance-marked JSONL file.
+    Build {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
 fn main() {
     let command = Cli::parse().command;
-    let configuration_error_code =
-        if matches!(command, Commands::Test { .. } | Commands::Run { .. }) {
-            2
-        } else {
-            1
-        };
+    let configuration_error_code = if matches!(
+        command,
+        Commands::Test { .. } | Commands::Run { .. } | Commands::Fixture { .. }
+    ) {
+        2
+    } else {
+        1
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("cannot create runtime");
     let result = runtime.block_on(async {
         match command {
+            Commands::Fixture {
+                command: FixtureCommand::Build { spec, out },
+            } => {
+                let summary = agent_blackbox::fixture::build(&spec, &out)?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                Ok(0)
+            }
             Commands::Run {
                 suite,
                 timeout_ms,

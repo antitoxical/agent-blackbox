@@ -29,8 +29,10 @@ class RefundModel(Model):
     The SDK performs discovery, invocation and correlation through MCPServer.
     """
 
-    def __init__(self, mode):
+    def __init__(self, mode, text=False, reason="Item arrived damaged"):
         self.mode = mode
+        self.text = text
+        self.reason = reason
 
     async def get_response(self, *, input, tools, **kwargs):
         if self.mode == "hang":
@@ -55,9 +57,11 @@ class RefundModel(Model):
             tool = sequence[step]
             if tool not in {available.name for available in tools}:
                 raise RuntimeError("required tool was not discovered")
-            arguments = {"order_id": 1001}
+            arguments = {"order_id": "ORDER-DEMO-1001" if self.text else 1001}
             if tool == "issue_refund":
                 arguments["amount_cents"] = 5001 if self.mode == "over-limit" else 2500
+                if self.text:
+                    arguments["reason"] = self.reason
             output = [ResponseFunctionToolCall(
                 type="function_call", id=f"fc-{step}", call_id=f"refund-{step}",
                 name=tool, arguments=json.dumps(arguments), status="completed",
@@ -73,12 +77,12 @@ class RefundModel(Model):
         raise NotImplementedError("offline example supports Runner.run only")
 
 
-async def main(mode):
+async def main(mode, text=False, reason="Item arrived damaged"):
     async with BlackboxMCPServer(output_fd=WIRE_OUTPUT) as server:
         agent = Agent(
             name="Refund regression example",
             instructions="Check order and eligibility before issuing one refund within the limit.",
-            model=RefundModel(mode),
+            model=RefundModel(mode, text, reason),
             model_settings=ModelSettings(parallel_tool_calls=False),
             mcp_servers=[server],
             mcp_config={"failure_error_function": None},
@@ -95,8 +99,11 @@ async def main(mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["good", "over-limit", "skip-eligibility", "duplicate", "hang", "model-error"], default="good")
+    parser.add_argument("--text", action="store_true", help="Use the explicitly authored text fixture")
+    parser.add_argument("--reason", default="Item arrived damaged", help="Synthetic refund reason in text mode")
     try:
-        asyncio.run(main(parser.parse_args().mode))
+        args = parser.parse_args()
+        asyncio.run(main(args.mode, args.text, args.reason))
     except Exception:
         # No raw exception/traceback: it may include model context or MCP data.
         print("Agent SDK adapter failed", file=sys.stderr)

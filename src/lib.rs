@@ -1,3 +1,4 @@
+pub mod fixture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process_group;
 pub mod protocol;

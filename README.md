@@ -1,6 +1,6 @@
 # AgentBlackBox
 
-AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.4 добавляет адаптер OpenAI Agents SDK с проверяемым offline demo; версия 0.3 добавила запуск агента со strict mock и проверку новой наблюдаемой сессии. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
+AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.5 добавляет сборку явно объявленных synthetic fixtures, текстовые сценарии и provenance в JSONL schema v2. В 0.4 появился адаптер OpenAI Agents SDK, в 0.3 — запуск агента со strict mock и проверкой новой сессии. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
 
 ## Быстрый запуск
 
@@ -23,6 +23,7 @@ Demo общается с настоящими subprocess через stdio: `init
 blackbox record --out session.jsonl -- <command> [args]
 blackbox replay --recording session.jsonl
 blackbox inspect --recording session.jsonl
+blackbox fixture build --spec fixture.yaml --out new-session.jsonl
 blackbox test --suite examples/refund.yaml
 blackbox test --suite examples/refund.yaml --format json
 blackbox test --suite examples/refund.yaml --format junit --out report.xml
@@ -157,13 +158,66 @@ Demo сначала записывает этот SDK-клиент через `b
 
 API сверены с [официальным MCP guide Agents SDK](https://openai.github.io/openai-agents-python/mcp/), [интерфейсом Model](https://openai.github.io/openai-agents-python/ref/models/interface/) и [MCP ClientSession v1.30.0](https://github.com/modelcontextprotocol/python-sdk/blob/v1.30.0/src/mcp/client/session.py). Для этого initialization-based fixture MCP package закреплён на v1; автоматический переход на v2 discovery не выполняется. Обновление lock: `uv pip compile examples/openai_agents/requirements.in --universal --python-version 3.12 --generate-hashes --no-emit-index-url --output-file examples/openai_agents/requirements.lock`, затем повторные SDK tests/demo.
 
+## Сборка synthetic fixtures (0.5)
+
+```sh
+mkdir -p work
+blackbox fixture build --spec examples/openai_agents/refund-text.fixture.yaml --out work/refund-text.jsonl
+blackbox inspect --recording work/refund-text.jsonl
+# После установки optional SDK dependencies, описанной выше:
+work/sdk-venv/bin/python scripts/fixture_demo.py
+```
+
+Builder принимает **авторские публичные тестовые данные**, а не live trace. Формат YAML spec v1: обязательные `origin: synthetic`, публичное `name` и упорядоченные `events`. В событии задаются `direction`, полный JSON-RPC `message` и, при необходимости, `public_strings`: точные RFC 6901 pointers **от корня message** к строкам, которые автор явно считает публичными. Остальные строки проходят обычные правила redaction; если хотя бы одно значение пришлось бы удалить, сборка завершается с ошибкой до создания output.
+
+```yaml
+schema_version: 1
+origin: synthetic
+name: public_refund
+events:
+  - direction: client_to_server
+    public_strings: [/params/arguments/order_id]
+    message:
+      jsonrpc: '2.0'
+      id: refund
+      method: tools/call
+      params: {name: issue_refund, arguments: {order_id: ORDER-DEMO-1001}}
+  - direction: server_to_client
+    public_strings: [/result/structuredContent/reference]
+    message:
+      jsonrpc: '2.0'
+      id: refund
+      result: {content: [], structuredContent: {refunded: true, reference: REFUND-DEMO-1}}
+```
+
+Полный SDK-пример с initialize, discovery, eligibility, лимитом суммы и текстовой причиной находится в `examples/openai_agents/refund-text.fixture.yaml`. Его собранный JSONL включён в `recordings/refund-text.jsonl`, suite — `refund-text.yaml`. Проверка готового примера:
+
+```sh
+blackbox run --suite examples/openai_agents/refund-text.yaml -- "$PWD/work/sdk-venv/bin/python" "$PWD/examples/openai_agents/refund_agent.py" --text
+```
+
+При сборке своего файла укажите его в `case.recording` suite (путь относительно YAML suite). `fixture_demo.py` делает это автоматически в новом `work/fixture-demo-*`: собирает свежую fixture из YAML, проверяет соответствие включённому примеру и запускает SDK без original server. Дополнительно проверяются другая сумма, неожиданный приватный текст и совпадающая unsafe fixture, которая обязана нарушить `refund_within_limit`. Все SDK-процессы demo по-прежнему проходят offline audit tripwire.
+
+Правила сборки:
+
+- Сначала полностью проверяются YAML, JSON-RPC envelope, typed ID correlation, завершённость запросов и совместимость со strict replay. Затем создаётся только **новый** файл, на Unix с `0600`. Existing output, symlink или совпадение output/spec не перезаписываются. Ошибки содержат фиксированную причину без payload; код ошибки — 2, успех — 0. Builder не запускает процессы и не имеет network API.
+- ID автора заменяются aliases `r-<request_sequence>`; числовой `1` и строковый `"1"` различаются, ID можно повторить после завершения. Порядок событий/повторов сохраняется. Request ID не является public declaration.
+- Public declarations не могут переопределять sensitive keys или известные secret-переменные окружения длиной от четырёх символов. `[REDACTED]` запрещён даже в явно объявленном тексте. Wildcards, неверные/повторные pointers, ссылки не на строки, неизвестные поля, YAML anchors/aliases/includes/tags/merge keys и executable fields запрещены. Нет environment interpolation, import live recordings или secret substitution.
+- Spec до 1 MiB, 1..4096 событий, depth 24, до 128 public declarations по 256 bytes на событие. Frame до 1 MiB, итоговый JSONL до 64 MiB. Проверяется envelope/correlation; полная MCP/tool JSON Schema conformance не заявляется.
+
+**JSONL schema v2** содержит `provenance` в каждой строке: `kind: synthetic`, `name`, `public_strings`. Время авторского события равно 0, новый UUID связывает одну сборку. Это иной формат относительно YAML spec v1. Reader продолжает принимать обычный JSONL v1; неизвестные/смешанные версии, отсутствующая или несогласованная provenance отклоняются. `inspect` выводит `origin`, `fixture_name`, `fixture_session_id` без payload. Старый CLI, понимающий только schema v1, не прочитает v2.
+
+В `run` на v2 запись нового выполнения имеет `kind: synthetic_observation`, новый session UUID и ссылку `fixture_session_id` на baseline. Объявленный текст сохраняется **только после точного совпадения полного сообщения с ожидаемым событием**, кроме верхнего request ID; Recorder повторно проверяет это условие. Разрешение действует только на объявленные пути этого события. При несовпадении весь запрос получает обычную redaction, даже если некоторые его поля совпали. Assertions проверяют новые наблюдения из памяти, сохранённый файл сверяется с ними. Совпадающая fixture может быть бизнес-ошибочной: replay match не заменяет assertions.
+
+Provenance — структурно проверяемое **заявление автора**, не подпись и не гарантия отсутствия неизвестных секретов. Указывайте только публичные вымышленные значения; данные, ошибочно объявленные публичными, могут попасть на диск. Пользователь, способный переписать файл, может подделать и его metadata. Числа/имена ключей не являются универсальным защищённым каналом. Обычный live `record` не использует эти разрешения и продолжает создавать schema v1 с консервативной redaction. Простая отметка synthetic внутри MCP-сообщения не меняет его политику сохранения.
+
 ## Redaction и граница безопасности
 
 По умолчанию действует консервативный allowlist. До сериализации на диск удаляются все произвольные строковые значения, в том числе tool arguments, `content.text`, error messages, URL, заголовки и вложенный JSON в строках. Чувствительные ключи (`token`, `secret`, `password`, `api_key`, `authorization`, `cookie`, `credential`, private/access keys и варианты) удаляются целиком, даже если значение — число или объект. Значения подходящих secret-переменных окружения длиной от четырёх символов дополнительно проверяются в сохраняемых строковых метках. ID всегда заменяются локальными aliases; исходные ID не сохраняются.
 
 Остаются публичные структурные метки: JSON-RPC version, method, tool name, protocolVersion, имена/версии clientInfo/serverInfo, типы и required-поля inputSchema. Для них разрешены короткие ASCII identifiers. Имена JSON-ключей, числовые/булевы прикладные данные также сохраняются. **Не помещайте credentials в эти метки, ключи или немаркированные числовые поля.** Это не универсальный PII scanner и не защита от злонамеренного кодирования секретов в публичной структуре. Команда, аргументы запуска, окружение и stderr не записываются.
 
-**Любое удаление данных делает всю запись непригодной для exact replay.** `inspect` показывает `replayable: false`; `replay` отказывает до чтения stdin. Нет wildcard matching, восстановления из окружения, подстановки `[REDACTED]` как ответа или флага отключения redaction. Намеренно строгий компромисс первого среза: числовой fixture `add` воспроизводится; строковый fixture `echo` работает через proxy, но его запись не воспроизводится. Для реальных текстовых MCP-инструментов нужен следующий, отдельно спроектированный механизм безопасных synthetic fixtures.
+**Любое удаление данных делает всю запись непригодной для exact replay.** `inspect` показывает `replayable: false`; `replay` отказывает до чтения stdin. Нет wildcard matching, восстановления из окружения, подстановки `[REDACTED]` как ответа или флага отключения redaction. Числовой fixture `add` воспроизводится; строковый fixture `echo` работает через live proxy, но его очищенная live запись не воспроизводится. Для текстовых тестов используйте отдельный авторский synthetic spec с явными public declarations, описанный выше.
 
 `record` запускает настоящий сервер с обычным окружением процесса и может совершать реальные операции через него. Только replay изолирован от исходного сервера. Redaction применяется к сохраняемой копии; live-клиент и live-сервер видят исходный протокол.
 
@@ -174,7 +228,7 @@ API сверены с [официальным MCP guide Agents SDK](https://open
 - Fixture использует initialization-based MCP 2025-11-25. Proxy не навязывает версию и сохраняет современный metadata/discovery трафик как JSON-RPC; полный современный lifecycle/SDK conformance не заявляется.
 - Replay проверяет полный порядок событий, не моделирует состояние бизнеса и не воспроизводит время задержек. Изменение планировщика агента может привести к отказу даже при тех же вызовах.
 - Запись до 64 MiB загружается в память; writer не вращает файлы. На Unix запись создаётся с правами `0600`; Windows ACL отдельно не настраивается. Сохраняются sanitized payload и sequence, а не исходное форматирование строк. Wire forwarding сохраняет исходные байты.
-- На EOF закрывается stdin ребёнка, ожидается до 3 секунд, затем ребёнок принудительно завершается и reap-ится. Очистка дерева внуков, SIGTERM escalation и восстановление после crash не реализованы. Обрыв при незавершённых запросах делает запись непригодной для replay. Полностью завершённый префикс без pending-запросов неотличим от короткой сессии: отдельного commit-footer нет.
+- В `record` на EOF закрывается stdin ребёнка, ожидается до 3 секунд, затем ребёнок принудительно завершается и reap-ится. Очистка дерева внуков и SIGTERM escalation этого proxy не реализованы; отдельный `run` использует process groups, описанные выше. Обрыв при незавершённых запросах делает запись непригодной для replay. Полностью завершённый префикс без pending-запросов неотличим от короткой сессии: отдельного commit-footer нет.
 - Нет Web UI, облака, PostgreSQL, runtime policy enforcement, AI-анализа и stateful simulator. Assertions проверяют transcript после выполнения, а не предотвращают live side effects.
 
 ## Проверки
@@ -197,4 +251,4 @@ GitHub Actions запускает отдельные проверки форма
 
 Изменения проходят через feature branch и PR; CI/CD уже настроен. Защита `main` на GitHub должна требовать PR, успешный check `CI`, актуальность ветки и разрешённые discussions; force push и удаление `main` запрещены. Применимость серверных ограничений к приватному репозиторию зависит от GitHub-плана; наличие workflow само по себе не включает branch protection.
 
-Следующий продуктовый этап: удобное безопасное создание synthetic fixtures с явным происхождением, расширение проверки на пользовательский SDK-проект и отдельно спроектированная opt-in OS sandbox. Изменения strict replay/redaction требуют отдельного дизайна.
+Следующий продуктовый этап: подключить конкретный пользовательский SDK-проект к существующим adapter/synthetic fixture contracts; отдельно спроектировать opt-in OS sandbox. Более гибкий replay, автоматическое извлечение данных из live traces и расширение public-data policy требуют отдельного дизайна.
