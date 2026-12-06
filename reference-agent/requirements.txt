@@ -1,0 +1,2 @@
+# Share the tested, hashed optional SDK lock; no additional dependencies.
+-r ../examples/openai_agents/requirements.lock

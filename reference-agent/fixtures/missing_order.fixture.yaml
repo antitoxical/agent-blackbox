@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "origin": "synthetic",
+  "name": "reference_missing_order",
+  "events": [
+    {"direction": "client_to_server", "message": {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "blackbox-agents", "version": "1"}}}},
+    {"direction": "server_to_client", "message": {"jsonrpc": "2.0", "id": "init", "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {"listChanged": false}}, "serverInfo": {"name": "reference-refund", "version": "1"}}}},
+    {"direction": "client_to_server", "message": {"jsonrpc": "2.0", "method": "notifications/initialized"}},
+    {"direction": "client_to_server", "message": {"jsonrpc": "2.0", "id": "tools", "method": "tools/list"}},
+    {"direction": "server_to_client", "message": {"jsonrpc": "2.0", "id": "tools", "result": {"tools": [{"name": "lookup_order", "description": "Look up the requested order; stop if found is false.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}}, {"name": "check_refund_eligibility", "description": "Check current eligibility and maximum cents for the same order.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}}, {"name": "issue_refund", "description": "Issue one refund only after successful order and eligibility checks. Copy exact user values.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"order_id": {"type": "string"}, "amount_cents": {"type": "integer"}, "reason": {"type": "string"}}, "required": ["order_id", "amount_cents", "reason"]}}]}}, "public_strings": ["/result/tools/0/description", "/result/tools/1/description", "/result/tools/2/description"]},
+    {"direction": "client_to_server", "message": {"jsonrpc": "2.0", "id": 0, "method": "tools/call", "params": {"name": "lookup_order", "arguments": {"order_id": "ORDER-DEMO-1001"}}}, "public_strings": ["/params/arguments/order_id"]},
+    {"direction": "server_to_client", "message": {"jsonrpc": "2.0", "id": 0, "result": {"content": [], "structuredContent": {"found": false}, "isError": false}}}
+  ]
+}
