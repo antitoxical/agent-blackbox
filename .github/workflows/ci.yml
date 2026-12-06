@@ -92,10 +92,47 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  reference:
+    name: Reference agent (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain and build CLI
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo build --locked --bin blackbox
+      - name: Install reference-agent locked dependencies
+        run: |
+          mkdir -p work
+          python3 -m venv work/reference-venv
+          work/reference-venv/bin/python -m pip --disable-pip-version-check install --only-binary=:all: --require-hashes -r reference-agent/requirements.txt
+      - name: Check provider limits and prove intentional regressions fail the gate
+        run: work/reference-venv/bin/python -W error::ResourceWarning -m unittest discover -s reference-agent/tests -v
+      - name: Evaluate eight application scenarios offline
+        run: work/reference-venv/bin/python reference-agent/pilot.py --blackbox "$PWD/target/debug/blackbox" --out work/reference-baseline
+      - name: Save application JSON and JUnit reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: reference-agent-${{ matrix.os }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            work/reference-baseline/report.json
+            work/reference-baseline/report.xml
+            work/reference-baseline/pilot.json
+          if-no-files-found: warn
+          retention-days: 14
+
   ci:
     name: CI
     if: always()
-    needs: [format, lint, test]
+    needs: [format, lint, test, reference]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -104,10 +141,12 @@ jobs:
           FORMAT_RESULT: ${{ needs.format.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          REFERENCE_RESULT: ${{ needs.reference.result }}
         run: |
           test "$FORMAT_RESULT" = success
           test "$LINT_RESULT" = success
           test "$TEST_RESULT" = success
+          test "$REFERENCE_RESULT" = success
 
   delivery:
     name: Deliver (${{ matrix.os }})

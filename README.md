@@ -1,6 +1,6 @@
 # AgentBlackBox
 
-AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.5 добавляет сборку явно объявленных synthetic fixtures, текстовые сценарии и provenance в JSONL schema v2. В 0.4 появился адаптер OpenAI Agents SDK, в 0.3 — запуск агента со strict mock и проверкой новой сессии. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
+AgentBlackBox записывает MCP tool interactions, воспроизводит их локально и проверяет бизнес-инварианты перед релизом AI-агента. Версия 0.6 добавляет reference-agent, восемь пилотных сценариев и явный opt-in облачный LLM-клиент. В 0.5 появились авторские synthetic fixtures и JSONL schema v2, в 0.4 — адаптер OpenAI Agents SDK, в 0.3 — запуск агента со strict mock. Один Rust crate, CLI `blackbox`, JSONL на диске. Код ядра — MIT.
 
 ## Быстрый запуск
 
@@ -211,6 +211,46 @@ blackbox run --suite examples/openai_agents/refund-text.yaml -- "$PWD/work/sdk-v
 
 Provenance — структурно проверяемое **заявление автора**, не подпись и не гарантия отсутствия неизвестных секретов. Указывайте только публичные вымышленные значения; данные, ошибочно объявленные публичными, могут попасть на диск. Пользователь, способный переписать файл, может подделать и его metadata. Числа/имена ключей не являются универсальным защищённым каналом. Обычный live `record` не использует эти разрешения и продолжает создавать schema v1 с консервативной redaction. Простая отметка synthetic внутри MCP-сообщения не меняет его политику сохранения.
 
+## Reference-agent и пилот (0.6)
+
+Готовый пользовательский агент и локальная LLM не требуются. `reference-agent/agent.py` — отдельная программа возврата заказа: настоящий SDK `Agent`/`Runner` с `OpenAIResponsesModel`, существующим inherited-stdio MCP adapter и инструкциями обработки публичного запроса. Решения по tools в live режиме принимает облачная модель; MCP-инструменты обслуживаются только локальным strict mock. В Rust replay/proxy не добавлены model clients или network API.
+
+```sh
+mkdir -p work
+python3 -m venv work/reference-venv
+work/reference-venv/bin/python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r reference-agent/requirements.txt
+work/reference-venv/bin/python reference-agent/pilot.py
+work/reference-venv/bin/python -W error::ResourceWarning -m unittest discover -s reference-agent/tests -v
+```
+
+По умолчанию pilot offline: официальный Responses HTTP-клиент использует только `httpx2.MockTransport` в памяти. Тестовый провайдер выбирает canned actions из реально полученной истории MCP results; исходный сервер не запускается. Вся agent-программа находится под прежним Python audit tripwire, запрещающим network/process attempts, включая atexit. Это проверка API serialization, SDK/tool loop, fixtures и бизнес-инвариантов; **она не измеряет качество LLM и не доказывает правильность промпта**.
+
+Восемь кейсов: approved refund, сумма ровно на лимите, один цент, отсутствующий заказ, ineligible order, превышенный лимит, нулевая сумма и нулевая доступная сумма. `catalog.py` задаёт публичный user input и отдельно ожидаемые calls; модели передаются только order ID, запрошенная сумма и reason. Eligibility/limit поступают через MCP. Каждый source spec явно помечен synthetic и содержит public declarations. Pilot компилирует выбранные `fixtures/*.fixture.yaml` через Rust builder, создаёт suite, запускает `blackbox run` и сохраняет новую наблюдаемую сессию каждого trial.
+
+Результаты находятся в новом `work/reference-agent-*`: `report.json` — неизменённый отчёт core runner, `report.xml` — JUnit из того же результата без повторного запуска, `pilot.json` — режим, лимиты, количества outcomes и per-trial status. Exit codes 0/1/2 сохраняют значение успех/регрессия/ошибка. `--out` принимает только новый каталог. Повторы и выбор кейсов:
+
+```sh
+work/reference-venv/bin/python reference-agent/pilot.py --case approved --repeats 3 --request-budget 12
+work/reference-venv/bin/python reference-agent/pilot.py --case approved --fault skip_eligibility
+```
+
+Вторая команда намеренно должна завершиться с exit 1. Fault injection разрешён только offline. Тесты отдельно требуют отказа при пропущенной eligibility, чрезмерной сумме и duplicate refund, проверяют совпадающую unsafe fixture с assertion failure, model/API errors, tool error без последующего refund и SIGTERM cleanup. Это отрицательные пробы работоспособности gate, не результаты настоящей LLM.
+
+Для live-прогона отдельно настройте `OPENAI_API_KEY` в окружении и `BLACKBOX_LIVE_MODEL` на выбранный public model ID с Responses API/function tools. Ключ не передаётся в argv и не сохраняется. Затем явно включите сеть для модели:
+
+```sh
+work/reference-venv/bin/python reference-agent/pilot.py --live --model "$BLACKBOX_LIVE_MODEL" --case approved
+work/reference-venv/bin/python reference-agent/pilot.py --live --model "$BLACKBOX_LIVE_MODEL" --case approved --repeats 3 --request-budget 12
+```
+
+Без ключа/модели live preflight возвращает 2 **до запуска процесса, создания артефактов и API-запросов**. Автоматического выбора модели или fallback нет. Live отправляет на `https://api.openai.com/v1/responses` инструкции, публичный synthetic input, schemas и результаты mock tools; это сетевые вызовы агента, не replay. Endpoint закреплён, environment proxy/redirects отключены, разрешены только POST Responses и три function tools. API и runner-managed model retries отключены, tracing/logging model data отключены, `store=False`. Final answer и model HTTP payloads не пишутся в отчёты. `store=False` не является обещанием нулевого хранения данных на стороне провайдера.
+
+Лимиты: по умолчанию 4 model attempts на trial (максимум 8), 512 output tokens на запрос (128..2048), request JSON до 64 KiB, response-size check до 128 KiB после чтения, HTTP timeout 10 s и core case deadline 45 s. Общий allocated request cap — 4 по умолчанию live и 32 offline, hard maximum 64; `cases × repeats × per-trial cap` обязан укладываться в бюджет до начала работы. Повторы 1..5. `--case all` для live требует явного большего request budget. Это **не денежный лимит**, не streaming memory cap и не OS sandbox; запрос может учитываться провайдером после локальной отмены. Обычный CI никогда не включает live и не требует API secrets.
+
+Для воспроизводимости используются pinned openai-agents 0.26.2/openai 3.63.0 и общий hashed dependency lock. OpenAI SDK автоматически пытается получить platform metadata через `uname`; небольшой `PilotOpenAI` фиксирует его per-client `_platform` cache как Unknown, включая SDK-created copies. Это изолированная зависимость от внутреннего поля закреплённой версии, проверяемая audit tests; при обновлении SDK её нужно перепроверить. Ограничения/аутентификация/HTTP transport этим не обходятся. API сверены с [официальной конфигурацией Agents SDK](https://openai.github.io/openai-agents-python/config/) и установленными pinned SDK sources.
+
+Отдельный matrix job `Reference agent` проверяет приложение на Linux/macOS, загружает только JSON/JUnit/summary и входит в итоговый `CI`, от которого зависит delivery. В этой среде API-ключ не настроен: реализованный cloud path пока не проверен настоящим LLM-прогоном. Offline pass нельзя считать успешной оценкой модели; выбранная реальная модель может давать безопасные, но отличающиеся от strict transcript вызовы. Для оценки стабильности используйте live repeats и анализируйте outcomes без автоматического ослабления matching/rebaselining.
+
 ## Redaction и граница безопасности
 
 По умолчанию действует консервативный allowlist. До сериализации на диск удаляются все произвольные строковые значения, в том числе tool arguments, `content.text`, error messages, URL, заголовки и вложенный JSON в строках. Чувствительные ключи (`token`, `secret`, `password`, `api_key`, `authorization`, `cookie`, `credential`, private/access keys и варианты) удаляются целиком, даже если значение — число или объект. Значения подходящих secret-переменных окружения длиной от четырёх символов дополнительно проверяются в сохраняемых строковых метках. ID всегда заменяются локальными aliases; исходные ID не сохраняются.
@@ -251,4 +291,4 @@ GitHub Actions запускает отдельные проверки форма
 
 Изменения проходят через feature branch и PR; CI/CD уже настроен. Защита `main` на GitHub должна требовать PR, успешный check `CI`, актуальность ветки и разрешённые discussions; force push и удаление `main` запрещены. Применимость серверных ограничений к приватному репозиторию зависит от GitHub-плана; наличие workflow само по себе не включает branch protection.
 
-Следующий продуктовый этап: подключить конкретный пользовательский SDK-проект к существующим adapter/synthetic fixture contracts; отдельно спроектировать opt-in OS sandbox. Более гибкий replay, автоматическое извлечение данных из live traces и расширение public-data policy требуют отдельного дизайна.
+Следующий продуктовый этап: выполнить live-пилот после настройки API-доступа, проверить стабильность выбранной модели и подключить конкретный пользовательский SDK-проект; отдельно спроектировать opt-in OS sandbox. Более гибкий replay, автоматическое извлечение данных из live traces и расширение public-data policy требуют отдельного дизайна.
